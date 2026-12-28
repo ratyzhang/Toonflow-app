@@ -21,6 +21,7 @@
     placement="bottom-start"
     :popperOptions="{ strategy: 'fixed', modifiers: [{ name: 'preventOverflow', options: { altAxis: true, padding: 8 } }] }"
     :showArrow="false"
+    :persistent="false"
     :showTimeout="0"
     :hideTimeout="0"
     :hideOnClick="false"
@@ -33,13 +34,13 @@
         @focus.self="menuLevel === 'nodes' && nodeMenuItemsRef?.focusFirst()"
         :aria-label="menuLevel === 'selection' ? '选区操作' : menuLevel === 'arrange' ? '整理选中节点' : menuLevel === 'actions' ? '操作菜单' : '添加节点'">
         <template v-if="menuLevel === 'selection'">
-          <el-dropdown-item v-if="saveSelection" command="saveSelection" :icon="IconFolderPlus" :disabled="selectionBusy || deleting || !canSaveSelection">
+          <el-dropdown-item v-if="saveSelection" command="saveSelection" :icon="IconLibraryPlus" :disabled="selectionBusy || deleting || !canSaveSelection">
             添加到素材库
           </el-dropdown-item>
           <el-dropdown-item command="duplicateSelection" :icon="IconCopyPlus" :disabled="selectionBusy || deleting || !selectedNodes.length">
             创建副本
           </el-dropdown-item>
-          <el-dropdown-item command="arrange" :icon="IconLayoutGrid" :disabled="!canArrangeSelection">
+          <el-dropdown-item command="arrange" :icon="IconLayoutDashboard" :disabled="!canArrangeSelection">
             <span>整理选中节点</span>
             <icon-chevron-right class="nextIcon" :size="14" />
           </el-dropdown-item>
@@ -49,6 +50,13 @@
             :disabled="selectionBusy || deleting || !selectedNodes.some((node) => node.deletable !== false)">
             {{ deleting ? "删除中…" : `删除选中节点（${selectedNodes.length}）` }}
           </el-dropdown-item>
+          <el-dropdown-item divided command="copySelectionAssets" :icon="IconCopy" :disabled="selectionBusy || deleting || !canCopySelectionAssets">
+            复制素材到剪贴板
+          </el-dropdown-item>
+          <el-dropdown-item command="copySelection" :icon="IconCopy" :disabled="selectionBusy || deleting || !selectedNodes.length">
+            复制节点到剪贴板
+          </el-dropdown-item>
+          <extensionMenu v-if="target" point="node.context" :target="selectionTarget" :blocked="selectionBusy || deleting" @close="menu?.handleClose()" />
         </template>
         <template v-else-if="menuLevel === 'arrange'">
           <el-dropdown-item command="selection" :icon="IconChevronLeft">返回选区操作</el-dropdown-item>
@@ -70,6 +78,7 @@
           <el-dropdown-item command="paste" :icon="IconClipboard" :disabled="!pasteNode || pasting">
             {{ pasting ? "粘贴中…" : "粘贴" }}
           </el-dropdown-item>
+          <extensionMenu v-if="target" point="canvas.context" :target="canvasTarget" @close="menu?.handleClose()" />
         </template>
         <template v-else>
           <el-dropdown-item v-if="!directNodes" command="actions" :icon="IconChevronLeft">返回操作菜单</el-dropdown-item>
@@ -99,16 +108,20 @@ import selectionHandle from "./selectionHandle.vue";
 import cascadeMenuItems, { type CascadeMenuItem } from "@toonflow/node-shared/cascadeMenuItems";
 import { translate } from "@toonflow/i18n/vue";
 import { generalSettings } from "@/stores/settings";
-import { filterNodeMenu, resolveNodeMenu } from "@toonflow/server/nodeMenu";
+import extensionMenu from "@/pages/workspace/components/extensionMenu.vue";
+import { nodeTarget, type WorkspaceTarget } from "@/pages/workspace/tenantTarget";
+import { filterNodeMenu, resolveNodeMenu } from "@toonflow/contracts/nodeMenu";
 import { getSelectionConnections } from "../selectionConnections";
 import { getSelectionRoots, getSelectionTree } from "../selectionNodes";
+import { canConnectNode, mountRemoteNode } from "../useDeferredNodes";
 import { arrangeSelection } from "../arrangeSelection";
 import {
   IconClipboard,
+  IconCopy,
   IconCopyPlus,
   IconTrash,
   IconBox,
-  IconFolderPlus,
+  IconLibraryPlus,
   IconUpload,
   IconPlus,
   IconArrowBackUp,
@@ -118,9 +131,11 @@ import {
   IconLayoutColumns,
   IconLayoutRows,
   IconLayoutGrid,
+  IconLayoutDashboard,
 } from "@tabler/icons-vue";
 
-const { remoteNodes = [], disabled = false, pasteNode, uploadFiles, saveSelection, canUndo = false, canRedo = false, selectionBusy = false, batchHistory } = defineProps<{
+const { remoteNodes = [], target, disabled = false, pasteNode, uploadFiles, saveSelection, canUndo = false, canRedo = false, selectionBusy = false, canCopyAssets, batchHistory } = defineProps<{
+  target?: WorkspaceTarget;
   remoteNodes?: { type: string; label: string }[];
   disabled?: boolean;
   pasteNode?: (position: { x: number; y: number }) => Promise<boolean>;
@@ -129,9 +144,10 @@ const { remoteNodes = [], disabled = false, pasteNode, uploadFiles, saveSelectio
   canUndo?: boolean;
   canRedo?: boolean;
   selectionBusy?: boolean;
+  canCopyAssets?: (nodes: GraphNode[]) => boolean;
   batchHistory?: (action: () => Promise<void>) => Promise<void>;
 }>();
-const emit = defineEmits<{ history: []; undo: []; redo: []; duplicateSelection: [] }>();
+const emit = defineEmits<{ history: []; undo: []; redo: []; duplicateSelection: []; copySelectionAssets: []; copySelection: [] }>();
 const menu = ref<DropdownInstance>();
 const menuList = ref<{ $el: HTMLElement }>();
 const menuVisible = ref(false);
@@ -144,11 +160,21 @@ const pasting = ref(false);
 const directNodes = ref(false);
 const menuAnchor = shallowRef({ getBoundingClientRect: () => new DOMRect() });
 const flow = useVueFlow();
+function canvasTarget() {
+  return menuVisible.value && !disabled ? target : undefined;
+}
+function selectionTarget() {
+  const selected = flow.getSelectedNodes.value;
+  const snapshot = selectedNodes.value;
+  if (selected.length !== snapshot.length || snapshot.some(node => flow.findNode(node.id) !== node || !node.selected)) return;
+  return nodeTarget(canvasTarget(), snapshot);
+}
 const { addNodes, screenToFlowCoordinate, onPaneContextMenu, onSelectionContextMenu, onPaneClick, onMoveStart } = flow;
 let nodePosition = { x: 0, y: 0 };
 type DraggedHandle = { node: GraphNode; id: string; type: HandleType; start: ConnectingHandle };
 const pendingHandle = shallowRef<DraggedHandle>();
 const pendingGroup = shallowRef<GraphNode[]>([]);
+let connectingId: string | undefined;
 const selectionHandleRef = ref<InstanceType<typeof selectionHandle>>();
 const groupHandleRefs = ref<InstanceType<typeof selectionHandle>[]>([]);
 const handleLayer = ref<HTMLElement>();
@@ -167,13 +193,14 @@ const canArrangeSelection = computed(() => {
       && Number.isFinite(node.dimensions.height) && node.dimensions.height > 0);
 });
 const canSaveSelection = computed(() => getSelectionTree(selectedNodes.value, flow.getNodes.value).some(node => getAssetOutputs(node.data ?? {}).length));
+const canCopySelectionAssets = computed(() => !!canCopyAssets?.(selectedNodes.value));
 const filteredNodes = computed(() => {
   const nodes = remoteNodes.map(node => ({
     ...node,
     icon: (flow.nodeTypes?.value?.[node.type] as { icon?: Component } | undefined)?.icon ?? IconBox,
   }));
   if (pendingGroup.value.length) {
-    if (!flow.nodesConnectable.value || pendingGroup.value.some(node => flow.findNode(node.id) !== node || node.connectable === false)) return [];
+    if (!flow.nodesConnectable.value || pendingGroup.value.some(node => flow.findNode(node.id) !== node || !canConnectNode(node))) return [];
     return nodes.filter(node => {
       const targets = (flow.nodeTypes?.value?.[node.type] as { handles?: NodeHandle[] } | undefined)?.handles?.filter(handle => handle.type === "target") ?? [];
       return pendingGroup.value.every(source => (source.data.handles as NodeHandle[] | undefined)?.some(output =>
@@ -182,7 +209,7 @@ const filteredNodes = computed(() => {
   }
   const handle = pendingHandle.value;
   if (!handle) return nodes;
-  if (flow.findNode(handle.node.id) !== handle.node || !flow.nodesConnectable.value || handle.node.connectable === false) return [];
+  if (flow.findNode(handle.node.id) !== handle.node || !flow.nodesConnectable.value || !canConnectNode(handle.node)) return [];
   const port = (handle.node.data.handles as NodeHandle[] | undefined)?.find((item) => item.id === handle.id && item.type === handle.type);
   if (!port) return [];
   return nodes.filter((node) => {
@@ -214,6 +241,7 @@ function clearSelectionHandles() {
 }
 
 function clearConnection() {
+  connectingId = undefined;
   if (pendingHandle.value) {
     pendingHandle.value = undefined;
     flow.endConnection();
@@ -300,7 +328,8 @@ async function addNode(type: string, position: { x: number; y: number }) {
 }
 
 async function handleCommand(command: unknown) {
-  if (disabled) return;
+  // 扩展菜单用对象命令，与原生操作名及节点类型隔离，不进入画布历史。
+  if (disabled || typeof command !== "string") return;
   if (command === "nodes" || command === "actions" || command === "selection" || command === "arrange") {
     if (command === "arrange" && !canArrangeSelection.value) return;
     menuLevel.value = command;
@@ -315,10 +344,12 @@ async function handleCommand(command: unknown) {
     saveSelection?.(selectedNodes.value);
     return;
   }
-  if (command === "duplicateSelection") {
-    if (selectionBusy || deleting.value || !selectedNodes.value.length) return;
+  if (command === "duplicateSelection" || command === "copySelectionAssets" || command === "copySelection") {
+    if (selectionBusy || deleting.value || !selectedNodes.value.length || (command === "copySelectionAssets" && !canCopySelectionAssets.value)) return;
     menu.value?.handleClose();
-    emit("duplicateSelection");
+    if (command === "duplicateSelection") emit("duplicateSelection");
+    else if (command === "copySelectionAssets") emit("copySelectionAssets");
+    else emit("copySelection");
     return;
   }
   if (command === "upload") {
@@ -347,7 +378,7 @@ async function handleCommand(command: unknown) {
 async function runCommand(command: unknown) {
   if (command === "horizontal" || command === "vertical" || command === "grid") {
     if (!canArrangeSelection.value) return;
-    arrangeSelection(flow, selectedNodes.value, command);
+    await arrangeSelection(flow, selectedNodes.value, command);
     menu.value?.handleClose();
     return;
   }
@@ -366,7 +397,7 @@ async function runCommand(command: unknown) {
     return;
   }
   const node = filteredNodes.value.find((option) => option.type === command);
-  if (!node) return;
+  if (!node || connectingId) return;
   const handle = pendingHandle.value;
   const group = pendingGroup.value;
   if (handle && flow.findNode(handle.node.id) !== handle.node) return;
@@ -380,11 +411,25 @@ async function runCommand(command: unknown) {
     if (created) flow.addSelectedNodes([created]);
     return menu.value?.handleClose();
   }
-  // ACT: 远端节点挂载后才注册端口，沿用画布工具的 nextTick 等待方式。
-  await nextTick();
-  const created = flow.findNode(id);
+  // 关菜单、重新拖线或切换画布会清掉本次连接，旧加载完成后不能操作新的菜单和选区。
+  connectingId = id;
+  let created: GraphNode;
+  try {
+    created = await mountRemoteNode(flow, flow.findNode(id));
+  } catch (error) {
+    if (connectingId !== id) return;
+    clearConnection();
+    menu.value?.handleClose();
+    ElMessage.error(error instanceof Error ? error.message : "节点加载失败");
+    return;
+  }
+  if (connectingId !== id || disabled) return;
+  connectingId = undefined;
+  if ((handle && flow.findNode(handle.node.id) !== handle.node) || group.some(source => flow.findNode(source.id) !== source)) {
+    clearConnection();
+    return menu.value?.handleClose();
+  }
   if (group.length) {
-    if (!created) return;
     const connections = flow.nodesConnectable.value
       ? getSelectionConnections(group, created, flow)
       : undefined;
@@ -404,10 +449,6 @@ async function runCommand(command: unknown) {
     return;
   }
   if (!handle) return;
-  if (!created || flow.findNode(handle.node.id) !== handle.node) {
-    clearConnection();
-    return menu.value?.handleClose();
-  }
   const sourceNode = handle.type === "source" ? handle.node : created;
   const targetNode = handle.type === "target" ? handle.node : created;
   const connection = (created.data.handles as NodeHandle[] | undefined)
@@ -421,8 +462,8 @@ async function runCommand(command: unknown) {
     .find(
       (item) =>
         flow.nodesConnectable.value &&
-        sourceNode.connectable !== false &&
-        targetNode.connectable !== false &&
+        canConnectNode(sourceNode) &&
+        canConnectNode(targetNode) &&
         validateConnection(item, { sourceNode, targetNode, nodes: flow.getNodes.value, edges: flow.getEdges.value })
     );
   if (connection) flow.addEdges(connection);

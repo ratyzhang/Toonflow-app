@@ -38,6 +38,7 @@ import type { MediaTool, MediaToolSelection } from "../mediaTools";
 import type { NodeMediaValue } from "@toonflow/nodes-scaffold/runtime";
 import { useNodeModel, type LocalModelItem } from "@toonflow/nodes-scaffold/nodeModel";
 import { getMediaMimeType } from "../mediaTypes";
+import { getPlatformName } from "../groupNodeModels";
 import { showNodeError } from "../showNodeError";
 
 const props = defineProps<{
@@ -106,6 +107,7 @@ function modelActionState(id: string): Pick<CascadeMenuItem, "disabled" | "note"
   if (!modelItems.value) return { disabled: true, note: translate("检测中") };
   const item = modelItems.value.get(id);
   if (item?.canRun) return {};
+  if (getPlatformName()) return { disabled: true, note: item?.installing ? translate("正在安装") : translate("请联系管理员安装") };
   if (!item || !openModelInstaller || (!item.fileName && !item.remoteAvailable) || (item.installed && item.requiredAssetIds?.length === 0)) {
     return { disabled: true, note: translate("不可用") };
   }
@@ -128,7 +130,9 @@ const catalog = computed(() => {
     const field = tool.fields?.find(item => item.key === tool.menuField);
     const presets = tool.menuPresets ?? field?.options?.map(option => ({ label: option.label, values: { [field.key]: option.value } }));
     const label = translate(tool.label);
-    const searchText = normalizeSearch([translate(tool.group), label, ...(tool.presets ?? []).map(preset => translate(preset.label))].join(" "));
+    // 没有分组的工具记在空分组下，直接列在第一层。
+    const group = tool.group ?? "";
+    const searchText = normalizeSearch([group && translate(group), label, ...(tool.presets ?? []).map(preset => translate(preset.label))].join(" "));
     const item: CascadeMenuItem & { searchText: string } = { id: tool.id, label, icon: tool.icon, searchText };
     const states = requiredModels(tool).map(modelActionState);
     const state = states.find(item => item.disabled) ?? states.find(item => item.note) ?? {};
@@ -146,9 +150,9 @@ const catalog = computed(() => {
       item.note = note;
       commands.set(item.id, { tool });
     }
-    const entries = groups.get(tool.group) ?? [];
+    const entries = groups.get(group) ?? [];
     entries.push(item);
-    groups.set(tool.group, entries);
+    groups.set(group, entries);
   }
   return { groups, commands };
 });
@@ -190,7 +194,7 @@ const items = computed<CascadeMenuItem[]>(() => {
     }));
   }
   if (!grouped.value) return [...groups.values()].flat();
-  return [...groups].map(([group, children]) => ({ id: group, label: translate(group), icon: children[0]?.icon, children }));
+  return [...groups].flatMap<CascadeMenuItem>(([group, children]) => group ? [{ id: group, label: translate(group), icon: children[0]?.icon, children }] : children);
 });
 
 function chooseSearchResult(event: KeyboardEvent) {
@@ -237,6 +241,7 @@ async function select(id: string) {
     const item = modelItems.value?.get(modelId);
     if (!item) return;
     if (!item.canRun) {
+      if (getPlatformName()) return;
       const sourceUrl = props.source?.url;
       close();
       const ready = await openModelInstaller?.(item.id);

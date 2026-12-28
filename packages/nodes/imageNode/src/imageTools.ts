@@ -1,8 +1,9 @@
-import { IconBackground, IconCube, IconEraser, IconFocus2, IconPhotoScan } from "@tabler/icons-vue";
+import { IconBackground, IconCube, IconEraser, IconFocus2, IconZoomScan } from "@tabler/icons-vue";
 import { markMessages } from "@toonflow/i18n/vue";
 import type { MediaTool, MediaToolContext, MediaToolResult } from "@toonflow/node-shared/mediaTools";
 import { runCommand } from "@toonflow/node-shared/mediaCommands";
-import { runMediaModelJob } from "@toonflow/node-shared/mediaModelJob";
+import { getPlatformName } from "@toonflow/node-shared/groupNodeModels";
+import { runMediaJob, runMediaModelJob } from "@toonflow/node-shared/mediaModelJob";
 import { readImageBitmap } from "./imageCanvas";
 import imageSequenceEditor from "./components/imageSequenceEditor.vue";
 import imageRepairMask from "./components/imageRepairMask.vue";
@@ -15,7 +16,7 @@ import { runImageModel } from "./imageModels";
 import { getSequenceFrame, imageTypes, imageSequenceTools, sequenceRatio } from "./imageSequenceTools";
 
 export const imageTools: MediaTool[] = markMessages<MediaTool[]>([
-  { id: "realEsrgan", modelId: "realEsrgan", label: "高清放大", icon: IconPhotoScan, group: "修图", sourceMimeTypes: imageTypes,
+  { id: "realEsrgan", modelId: "realEsrgan", label: "高清放大", icon: IconZoomScan, sourceMimeTypes: imageTypes,
     editor: imageUpscaleEditor, fields: [{ key: "scale", label: "放大倍数", type: "number", min: 2, max: 4, value: 4 }] },
   { id: "migan", modelId: "migan", label: "擦除物体", icon: IconEraser, group: "修图", sourceMimeTypes: imageTypes,
     editor: imageRepairMask, fields: [{ key: "mask", label: "修复选区", type: "text", value: "" }] },
@@ -56,7 +57,7 @@ export async function runImageTool(id: string, context: MediaToolContext): Promi
   const frame = document.createElement("canvas");
   const ctx = frame.getContext("2d");
   if (!ctx) throw new Error("无法创建图片画布");
-  const ffmpeg = await context.ffmpeg();
+  const ffmpeg = getPlatformName() ? undefined : await context.ffmpeg();
   const temp = `${outputDirectory}/slides`;
   await workspace.mkdir(temp);
   try {
@@ -78,6 +79,12 @@ export async function runImageTool(id: string, context: MediaToolContext): Promi
       const blob = await new Promise<Blob>((resolve, reject) => frame.toBlob(value => value ? resolve(value) : reject(new Error("图片编码失败")), "image/png"));
       signal.throwIfAborted();
       await workspace.write(`${temp}/slide${String(i).padStart(4, "0")}.png`, blob, true);
+    }
+    if (!ffmpeg) {
+      return await runMediaJob<MediaToolResult[]>("/api/workspaces/processMedia", {
+        directory: context.directory, source: `${temp}/slide0000.png`, output: outputDirectory,
+        options: { action: "slides", count: paths.length, duration, sound: sound[0] },
+      }, signal, context.reportProgress);
     }
     const command = slideshow
       ? ffmpeg(`${temp}/slide%04d.png`).inputOptions("-framerate", `1/${duration}`, "-start_number", "0")

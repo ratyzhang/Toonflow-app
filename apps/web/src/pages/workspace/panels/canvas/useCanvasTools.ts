@@ -1,17 +1,18 @@
 import { inject, nextTick, watch, type Ref } from "vue";
 import { useVueFlow, type GraphNode, type XYPosition } from "@vue-flow/core";
-import { useNodeEvent, useNodeToolsContext, validateConnection } from "@toonflow/nodes-scaffold/runtime";
+import { mountPendingNodes, useNodeEvent, useNodeToolsContext, validateConnection } from "@toonflow/nodes-scaffold/runtime";
 import { canvasSchemas, isNodeToolAllowed, type CanvasContext, type CanvasToolCall } from "@toonflow/tool-canvas/runtime";
 import { asrRequestSchema } from "@toonflow/tools-scaffold/runtime";
-import { pluginDevelopmentSchema, type PluginInstallPreview, type PluginUploadDraft } from "@toonflow/server/pluginDevelopment";
+import { pluginDevelopmentSchema, type PluginInstallPreview, type PluginUploadDraft } from "@toonflow/contracts/pluginDevelopment";
 import { isBrowserAudioAsrSupported, transcribeBrowserAudio } from "@toonflow/asr";
 import useWorkspaceFiles from "@/lib/workspaceFiles";
 import http from "@/lib/http";
 import { confirmPluginInstall } from "@/lib/pluginInstallConfirmation";
 import { openPluginUploadKey } from "@/components/settings/panels/pluginMarket/marketUpload";
-import { useWorkspaceStore } from "@/stores/workspace";
+import { useWorkspaceProject } from "@/stores/workspace";
 import { agentNodeToolPermissions } from "@/stores/settings";
 import { arrangeCanvas } from "./arrangeCanvas";
+import { canConnectNode, mountRemoteNode } from "./useDeferredNodes";
 import { canvasEdgeSummary, canvasNodeSummary, createCanvasQueries, isCanvasRead } from "./canvasQueries";
 
 export function useCanvasTools(options: {
@@ -31,7 +32,7 @@ export function useCanvasTools(options: {
   resolveCanvasContext?(id: string, signal?: AbortSignal): Promise<CanvasContext | undefined>;
 }) {
   const flow = useVueFlow();
-  const workspaceStore = useWorkspaceStore();
+  const project = useWorkspaceProject();
   const openPluginUpload = inject(openPluginUploadKey)!;
   const getNodeTools = useNodeToolsContext();
   let nodeRevision = 0;
@@ -160,6 +161,9 @@ export function useCanvasTools(options: {
 
   async function execute(request: CanvasToolCall, signal: AbortSignal, canvasId: string): Promise<unknown> {
     signal.throwIfAborted();
+    // 画布延后挂载的节点先全部挂上：Agent 看到的节点函数、做的复制和删除都要用节点自己的组件。
+    await mountPendingNodes(flow);
+    signal.throwIfAborted();
     if (!canvasId && !["getCanvas", "addCanvas", "switchCanvas", "developPlugin"].includes(request.name)) throw new Error("请先选择画布");
     if (isCanvasRead(request.name)) {
       await nextTick();
@@ -169,7 +173,7 @@ export function useCanvasTools(options: {
     switch (request.name) {
       case "developPlugin": {
         const args = pluginDevelopmentSchema.parse(request.args);
-        const directory = workspaceStore.project?.directory;
+        const directory = project.value?.directory;
         if (!directory) throw new Error("请先选择工作目录");
         const develop = <T>(action: typeof args.action | "previewInstall" = args.action, installDigest?: string) =>
           http<T>({ method: "POST", url: "/api/plugins/develop", data: { directory, ...args, action, installDigest }, signal, timeout: 360000 });
@@ -196,7 +200,7 @@ export function useCanvasTools(options: {
       case "transcribeAudio": {
         const { path, lang } = asrRequestSchema.parse(request.args);
         if (!isBrowserAudioAsrSupported()) throw new Error("当前浏览器或 WebView 不支持音频文件语音识别");
-        const directory = workspaceStore.project?.directory;
+        const directory = project.value?.directory;
         if (!directory) throw new Error("请先选择工作目录");
         const content = await useWorkspaceFiles(directory).read(path);
         signal.throwIfAborted();
@@ -231,7 +235,7 @@ export function useCanvasTools(options: {
         if (!type) throw new Error("节点类型未启用或尚未加载，请先查询 getCanvas");
         const id = crypto.randomUUID();
         flow.addNodes({ id, type: type.type, position: nodePosition(args.position), data: { label: args.label ?? type.label } });
-        await nextTick();
+        await mountRemoteNode(flow, flow.findNode(id));
         signal.throwIfAborted();
         return nodeInfo(id);
       }
@@ -276,7 +280,7 @@ export function useCanvasTools(options: {
         const entries = connections.map(connection => {
           const sourceNode = findNode(connection.source);
           const targetNode = findNode(connection.target);
-          if (!flow.nodesConnectable.value || sourceNode.connectable === false || targetNode.connectable === false) {
+          if (!flow.nodesConnectable.value || !canConnectNode(sourceNode) || !canConnectNode(targetNode)) {
             throw new Error(`节点不允许连接：${connection.source} -> ${connection.target}`);
           }
           const existing = edges.find(edge => edge.source === connection.source && edge.target === connection.target

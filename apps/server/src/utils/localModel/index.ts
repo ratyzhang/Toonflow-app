@@ -5,6 +5,7 @@ import { createReadStream, lstat, mkdir, open, rename, unlink } from "@toonflow/
 import { t, translateMessage } from "@/lib/i18n";
 import { getRuntimePlatform } from "@/lib/platform";
 import conf from "@/utils/conf";
+import { isEnabled } from "@/utils/multiTenant/mode";
 import { modelAssets, type ModelAsset } from "@/utils/localModel/catalog";
 import type { LocalModelItem, LocalModelsStatus } from "@/types/localModels";
 import { localModelId, localModelOwnerSchema } from "@toonflow/plugin-server/localModels";
@@ -16,7 +17,7 @@ import { notifyModelChange } from "@/utils/localModel/events";
 export { modelChanges, notifyModelCatalogChange } from "@/utils/localModel/events";
 
 const version = "1.22.0";
-const directory = join(dirname(conf.path), "model");
+const directory = join(dirname(conf.path), isEnabled() ? "multiTenant/model" : "model");
 const runtime = getRuntimePlatform();
 const platform = runtime.mobile && runtime.os === "linux" ? "android" : runtime.os;
 const target = `${platform}-${process.arch}`;
@@ -45,8 +46,14 @@ const directMlBuilds: Record<string, { size: number; sha256: string }> = {
   "win32-arm64": { size: 18444840, sha256: "a82404215a52af1597e8740df04c2273107729a1f6e91f3236696432f82c3420" },
 };
 const directMl = directMlBuilds[target];
+// 仅收录画布媒体工具及其依赖。插件自定义清单和单机模型目录不参与站点安装或解析。
+const mediaModels = new Set([
+  "rife", "realEsrgan", "rvmMobileNet", "ormbg", "vitTrack", "bigLama", "ppOcrV5Det", "ppOcrV5Rec", "sttn", "raft",
+  "demucs", "deepFilterNet", "sileroVad", "whisper", "whisperRuntime",
+  "teed", "animeFace", "palmDetection", "handPose", "deepBump", "migan", "depthAnything", "xfeat",
+]);
 const builtinAssets: ModelAsset[] = [runtimeAsset, ...(directMl ? [{ id: "directMl", name: "DirectML", displayName: markMessages("Windows 显卡加速运行库"), version,
-  fileName: "DirectML.dll", ...directMl, sources: runtimeSources("DirectML.dll") }] : []), ...modelAssets];
+  fileName: "DirectML.dll", ...directMl, sources: runtimeSources("DirectML.dll") }] : []), ...modelAssets.filter(asset => !isEnabled() || mediaModels.has(asset.id))];
 const installing = new Map<string, NonNullable<LocalModelItem["progress"]>>();
 const verification = new Map<string, { fingerprint: string; matches: Promise<boolean> }>();
 
@@ -63,7 +70,7 @@ function assetsForPlugin(manifest: Awaited<ReturnType<typeof getPluginModelOwner
 }
 
 async function findAsset(id: string) {
-  if (!id.includes(":")) return builtinAssets.find(asset => asset.id === id);
+  if (isEnabled() || !id.includes(":")) return builtinAssets.find(asset => asset.id === id);
   const [kind, name, key, ...rest] = id.split(":");
   const owner = localModelOwnerSchema.safeParse({ kind, name });
   if (!owner.success || !key || rest.length) return;
@@ -119,10 +126,21 @@ async function isInstalled(asset: ModelAsset) {
   }
 }
 
+// 转录只需判断可选的对白检测能否运行，不扫描其它模型或插件清单。
+export async function canDetectSpeech() {
+  const model = await getRegisteredModel("sileroVad");
+  if (getDeploymentModelRunner(model)) return true;
+  await ensureDirectory();
+  return await isInstalled(model) && await isInstalled(runtimeAsset);
+}
+
 export async function getStatus(): Promise<LocalModelsStatus> {
   await ensureDirectory();
-  const [manifests, changes] = await Promise.all([listPluginModelOwners(), readPluginModelChanges()]);
-  const assets = [...builtinAssets, ...manifests.flatMap(manifest => assetsForPlugin(manifest, changes))];
+  const assets = [...builtinAssets];
+  if (!isEnabled()) {
+    const [manifests, changes] = await Promise.all([listPluginModelOwners(), readPluginModelChanges()]);
+    assets.push(...manifests.flatMap(manifest => assetsForPlugin(manifest, changes)));
+  }
   if (assets.length > builtinAssets.length) await ensureDirectory(join(directory, "plugins"));
   const installedIds = new Set<string>();
   const remoteIds = new Set<string>();
@@ -162,7 +180,7 @@ export async function resolveInstalledModel(id: string) {
   const asset = await getRegisteredModel(id);
   await ensureDirectory();
   if (asset.owner) await ensureDirectory(join(directory, "plugins"));
-  if (!await isInstalled(asset)) throw Object.assign(new Error("请先在本地模型列表中安装对应版本的文件"), { status: 409 });
+  if (!await isInstalled(asset)) throw Object.assign(new Error(isEnabled() ? "请联系管理员安装本地模型及其依赖" : "请先在本地模型列表中安装对应版本的文件"), { status: 409 });
   await checkPluginAsset(asset);
   return { ...asset, path: assetPathFor(asset) };
 }
@@ -196,13 +214,31 @@ async function* streamAsset(source: ModelAsset["sources"][number], size: number,
   throw new Error("文件下载失败，请更换下载源后重试");
 }
 
-async function* downloadFile(asset: ModelAsset, sourceId: string) {
+// report 用于合成的模型：合成前没有内容可交给 installModel，下载进度由它报告。
+async function* downloadFile(asset: ModelAsset, sourceId: string, report: (received: number) => void) {
   const source = asset.sources.find(item => item.id === sourceId);
   if (!source) throw Object.assign(new Error("此下载源暂不可用，请选择其他下载源"), { status: 400 });
   try {
     const signal = AbortSignal.timeout(30 * 60_000);
     if (asset.owner) yield* streamPublicFile(source.url, { signal, maxBytes: asset.size, label: "本地模型", httpsOnly: true });
-    else yield* streamAsset(source, asset.size, signal);
+    else if (asset.parts && asset.build) {
+      const files: Uint8Array[] = [];
+      let received = 0;
+      for (const part of asset.parts) {
+        const chunks: Uint8Array[] = [], hash = createHash("sha256");
+        let size = 0;
+        for await (const chunk of streamAsset({ ...source, url: new URL(part.fileName, source.url).href }, part.size, signal)) {
+          size += chunk.byteLength;
+          if (size > part.size) break;
+          hash.update(chunk);
+          chunks.push(chunk);
+          report(received += chunk.byteLength);
+        }
+        if (size !== part.size || hash.digest("hex") !== part.sha256) throw Object.assign(new Error("模型校验失败，请使用对应版本的文件"), { status: 422 });
+        files.push(Buffer.concat(chunks));
+      }
+      yield asset.build(files);
+    } else yield* streamAsset(source, asset.size, signal);
   } catch (cause) {
     if (cause instanceof Error && "status" in cause) throw cause;
     throw Object.assign(new Error("文件下载失败，请更换下载源后重试", { cause }), { status: 502 });
@@ -230,19 +266,23 @@ export async function installModel(id: string | undefined, input: string | Async
     temporary = true;
     try {
       const hash = createHash("sha256");
-      for await (const chunk of typeof input === "string" ? downloadFile(asset, input) : input) {
-        if (progress.received + chunk.byteLength > asset.size) throw mismatch();
+      // 进度取已下载和已写入中较大的一个：合成的模型先下载各部分，合成后才一次写入。
+      let written = 0;
+      const advance = (received: number) => {
+        progress.received = Math.min(asset.size, Math.max(progress.received, received));
+        if (Date.now() - lastUpdate < 500) return;
+        lastUpdate = Date.now();
+        notify();
+      };
+      for await (const chunk of typeof input === "string" ? downloadFile(asset, input, advance) : input) {
+        if (written + chunk.byteLength > asset.size) throw mismatch();
         hash.update(chunk);
         await handle.writeFile(chunk);
-        progress.received += chunk.byteLength;
-        if (Date.now() - lastUpdate >= 500) {
-          lastUpdate = Date.now();
-          notify();
-        }
+        advance(written += chunk.byteLength);
       }
       progress.phase = "verifying";
       notify();
-      if (progress.received !== asset.size || hash.digest("hex") !== asset.sha256) throw mismatch();
+      if (written !== asset.size || hash.digest("hex") !== asset.sha256) throw mismatch();
     } finally {
       await handle.close();
     }

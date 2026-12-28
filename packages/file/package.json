@@ -5,7 +5,11 @@
   "type": "module",
   "exports": {
     ".": "./src/index.ts",
-    "./bun": "./src/bun.ts"
+    "./atomicTemporary": "./src/atomicTemporary.ts",
+    "./bun": "./src/bun.ts",
+    "./objectStore": "./src/objectStore.ts",
+    "./s3": "./src/s3.ts",
+    "./webdav": "./src/webdav.ts"
   },
   "scripts": { "typecheck": "tsc" },
   "dependencies": {

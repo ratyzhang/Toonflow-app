@@ -13,7 +13,9 @@
     "./subtitleRepair": "./src/subtitleRepair.ts",
     "./videoRecognition": "./src/videoRecognition.ts",
     "./videoTracking": "./src/videoTracking.ts",
-    "./soundTools": "./src/videoSound.ts",
+    "./objectErase": "./src/objectErase.ts",
+    "./soundTools": "./src/videoTools.ts",
+    "./videoJobs": "./src/videoJobs.ts",
     "./videoActions": "./src/components/videoActions.vue",
     "./videoPlayer": "./src/components/videoPlayer.vue",
     "./videoScaleOptions": "./src/components/videoScaleOptions.vue"
