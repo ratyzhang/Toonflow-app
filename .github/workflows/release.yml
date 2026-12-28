@@ -100,11 +100,12 @@ jobs:
           // const linux = findInstaller("Linux x64", name => name === `toonflow-${version}-linux-x64.deb`);
           // const linuxArm = findInstaller("Linux ARM64", name => name === `toonflow-${version}-linux-arm64.deb`);
           // const android = findInstaller("Android ARM64", name => name === `toonflow-${version}-android-arm64.apk`);
-          const missingSiteFiles = ["x64", "arm64"].flatMap(arch => {
-            const archive = `toonflow-${version}-site-linux-${arch}.tar.gz`;
-            return [archive, archive + ".sha256"];
-          }).filter(name => !files.includes(name));
-          if (missingSiteFiles.length) throw new Error(`缺少 Linux 站点发布文件：${missingSiteFiles.join("、")}`);
+          // 暂不发布 Linux 站点包，先不校验 site-linux-* 产物。
+          // const missingSiteFiles = ["x64", "arm64"].flatMap(arch => {
+          //   const archive = `toonflow-${version}-site-linux-${arch}.tar.gz`;
+          //   return [archive, archive + ".sha256"];
+          // }).filter(name => !files.includes(name));
+          // if (missingSiteFiles.length) throw new Error(`缺少 Linux 站点发布文件：${missingSiteFiles.join("、")}`);
           const baseUrl = `${process.env.GITHUB_SERVER_URL}/${process.env.GITHUB_REPOSITORY}/releases/download/v${version}`;
           const download = name => `${baseUrl}/${encodeURIComponent(name)}`;
           writeFileSync("releaseBody.md", [
