@@ -9,6 +9,8 @@ import type { DesktopRuntime, desktopUpdateAttempt, updateSnapshot } from "@/typ
 import { msg, translateError, translateMessage } from "@/lib/i18n";
 import { messageError } from "@toonflow/i18n/errors";
 
+export { selectMacDirectory } from "./macFileDialog";
+
 const updateBaseUrls = {
   // ACT: OSS 用 toonflow/latest 固定入口承载最新版本的扁平更新文件，客户端无需预知版本号。
   official: "https://toonflow-app.oss-cn-hangzhou.aliyuncs.com/toonflow/latest",

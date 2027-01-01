@@ -11,6 +11,13 @@ on:
       ref:
         description: 留空使用当前选择的版本；签名构建要求与所选工作流版本为同一提交
         type: string
+      artifactRunId:
+        description: 补发时填写原标签构建的运行 ID，并从 master 运行。留空则正常构建和发布
+        type: string
+      desktopUpdatesOnly:
+        description: 仅将原构建的六个桌面版本发布到更新托管网站，需填写运行 ID，不上传或登记在线预览
+        type: boolean
+        default: false
   push:
     tags:
       - "v*"
@@ -25,6 +32,7 @@ concurrency:
 jobs:
   build:
     name: 构建所有平台版本
+    if: ${{ !inputs.artifactRunId && !inputs.desktopUpdatesOnly }}
     uses: ./.github/workflows/debug.yml
     with:
       target: all
@@ -32,6 +40,7 @@ jobs:
       version: ${{ inputs.version || github.ref_name }}
       generatePatch: true
       androidRelease: true
+      buildHtml: true
     secrets:
       MACOS_CERTIFICATE_BASE64: ${{ secrets.MACOS_CERTIFICATE_BASE64 }}
       MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
@@ -42,26 +51,63 @@ jobs:
       MACOS_NOTARIZATION_KEY_BASE64: ${{ secrets.MACOS_NOTARIZATION_KEY_BASE64 }}
 
   release:
-    name: 发布 GitHub Release
+    name: ${{ inputs.desktopUpdatesOnly && '发布桌面更新' || '发布 GitHub Release' }}
     needs: build
+    if: ${{ !cancelled() && (needs.build.result == 'success' || ((inputs.artifactRunId || inputs.desktopUpdatesOnly) && needs.build.result == 'skipped')) }}
     runs-on: ubuntu-24.04
     permissions:
       contents: write
+      actions: read
     steps:
       - name: 校验已有版本标签
         env:
           GH_TOKEN: ${{ github.token }}
-          releaseVersion: ${{ needs.build.outputs.version }}
+          releaseVersion: ${{ needs.build.outputs.version || inputs.version }}
           buildCommit: ${{ needs.build.outputs.commit }}
+          artifactRunId: ${{ inputs.artifactRunId }}
+          desktopUpdatesOnly: ${{ inputs.desktopUpdatesOnly }}
+          buildRef: ${{ inputs.ref }}
         run: |
           node --input-type=module <<'JS'
-          const tag = `refs/tags/v${process.env.releaseVersion}`;
+          import { appendFileSync } from "node:fs";
+          const version = process.env.releaseVersion.replace(/^v/, "");
+          if (!/^\d+\.\d+\.\d+$/.test(version)) throw new Error("版本号必须为 X.Y.Z");
+          const tag = `refs/tags/v${version}`;
           const api = `${process.env.GITHUB_API_URL}/repos/${process.env.GITHUB_REPOSITORY}`;
           const headers = { Authorization: `Bearer ${process.env.GH_TOKEN}`, Accept: "application/vnd.github+json" };
-          let response = await fetch(`${api}/git/ref/tags/v${process.env.releaseVersion}`, {
+          const runId = process.env.artifactRunId;
+          const desktopUpdatesOnly = process.env.desktopUpdatesOnly === "true";
+          if (desktopUpdatesOnly && !runId) throw new Error("补发桌面更新需要原标签构建的运行 ID");
+          let commit = process.env.buildCommit;
+          if (runId) {
+            if (process.env.GITHUB_REF !== "refs/heads/master" || process.env.buildRef || !/^[1-9]\d*$/.test(runId)) {
+              throw new Error("补发时请选择 master、留空 ref 并填写数字运行 ID");
+            }
+            const request = async path => {
+              const response = await fetch(`${api}/actions/runs/${runId}${path}`, { headers, signal: AbortSignal.timeout(30000) });
+              if (!response.ok) throw new Error(`读取原构建失败（HTTP ${response.status}）`);
+              return response.json();
+            };
+            const run = await request("");
+            if (run.event !== "push" || run.head_branch !== `v${version}` || run.path !== ".github/workflows/release.yml" ||
+                run.head_repository?.full_name !== process.env.GITHUB_REPOSITORY || run.status !== "completed") {
+              throw new Error("只能使用本仓库对应版本标签触发并已结束的正式构建");
+            }
+            const { jobs } = await request("/jobs?per_page=100");
+            const builds = jobs.filter(job => job.name.startsWith("构建所有平台版本 / "));
+            if (!builds.length || builds.some(job => job.conclusion !== "success")) throw new Error("原构建未完成全部平台打包");
+            const release = await fetch(`${api}/releases/tags/v${version}`, { headers, signal: AbortSignal.timeout(30000) });
+            if (!release.ok && release.status !== 404) throw new Error(`检查已有发布失败（HTTP ${release.status}）`);
+            if (desktopUpdatesOnly) {
+              if (!release.ok || (await release.json()).draft) throw new Error("补发桌面更新前请先发布对应的 GitHub Release");
+            } else if (release.ok) throw new Error("该版本已有 GitHub Release，请勿重复补发");
+            commit = run.head_sha;
+          }
+          let response = await fetch(`${api}/git/ref/tags/v${version}`, {
             headers,
             signal: AbortSignal.timeout(30000),
           });
+          if (runId && response.status === 404) throw new Error(`补发所需的 ${tag} 不存在`);
           if (response.status !== 404) {
             if (!response.ok) throw new Error(`读取版本标签失败（HTTP ${response.status}）`);
             let { object } = await response.json();
@@ -70,18 +116,20 @@ jobs:
               if (!response.ok) throw new Error(`解析版本标签失败（HTTP ${response.status}）`);
               ({ object } = await response.json());
             }
-            if (object.type !== "commit" || object.sha !== process.env.buildCommit) throw new Error(`${tag} 与构建提交不一致，请使用新版本号或选择该标签对应的代码。`);
+            if (object.type !== "commit" || object.sha !== commit) throw new Error(`${tag} 与构建提交不一致，请使用新版本号或选择该标签对应的代码。`);
           }
+          appendFileSync(process.env.GITHUB_ENV, `releaseVersion=${version}\n`);
           JS
       - name: 下载各平台产物
         uses: actions/download-artifact@v8
         with:
-          pattern: toonflow-${{ needs.build.outputs.version }}-*
+          pattern: toonflow-${{ env.releaseVersion }}-*
+          github-token: ${{ inputs.artifactRunId && github.token || '' }}
+          run-id: ${{ inputs.artifactRunId || github.run_id }}
           path: artifacts
           merge-multiple: true
       - name: 生成下载说明
-        env:
-          releaseVersion: ${{ needs.build.outputs.version }}
+        if: ${{ !inputs.desktopUpdatesOnly }}
         run: |
           node --input-type=module <<'JS'
           import { readdirSync, writeFileSync } from "node:fs";
@@ -95,17 +143,16 @@ jobs:
           };
           const windows = findInstaller("Windows x64", name => name === `toonflow-${version}-Setup.exe`);
           const windowsArm = findInstaller("Windows ARM64", name => name === `toonflow-${version}-win-arm64-Setup.exe`);
-          // const macArm = findInstaller("macOS ARM64", name => name === `toonflow-${version}-macos-arm64.pkg`);
-          // const macIntel = findInstaller("macOS x64", name => name === `toonflow-${version}-macos-x64.pkg`);
-          // const linux = findInstaller("Linux x64", name => name === `toonflow-${version}-linux-x64.deb`);
-          // const linuxArm = findInstaller("Linux ARM64", name => name === `toonflow-${version}-linux-arm64.deb`);
-          // const android = findInstaller("Android ARM64", name => name === `toonflow-${version}-android-arm64.apk`);
-          // 暂不发布 Linux 站点包，先不校验 site-linux-* 产物。
-          // const missingSiteFiles = ["x64", "arm64"].flatMap(arch => {
-          //   const archive = `toonflow-${version}-site-linux-${arch}.tar.gz`;
-          //   return [archive, archive + ".sha256"];
-          // }).filter(name => !files.includes(name));
-          // if (missingSiteFiles.length) throw new Error(`缺少 Linux 站点发布文件：${missingSiteFiles.join("、")}`);
+          const macArm = findInstaller("macOS ARM64", name => name === `toonflow-${version}-macos-arm64.pkg`);
+          const macIntel = findInstaller("macOS x64", name => name === `toonflow-${version}-macos-x64.pkg`);
+          const linux = findInstaller("Linux x64", name => name === `toonflow-${version}-linux-x64.deb`);
+          const linuxArm = findInstaller("Linux ARM64", name => name === `toonflow-${version}-linux-arm64.deb`);
+          const android = findInstaller("Android ARM64", name => name === `toonflow-${version}-android-arm64.apk`);
+          const missingSiteFiles = ["x64", "arm64"].flatMap(arch => {
+            const archive = `toonflow-${version}-site-linux-${arch}.tar.gz`;
+            return [archive, archive + ".sha256"];
+          }).filter(name => !files.includes(name));
+          if (missingSiteFiles.length) throw new Error(`缺少 Linux 站点发布文件：${missingSiteFiles.join("、")}`);
           const baseUrl = `${process.env.GITHUB_SERVER_URL}/${process.env.GITHUB_REPOSITORY}/releases/download/v${version}`;
           const download = name => `${baseUrl}/${encodeURIComponent(name)}`;
           writeFileSync("releaseBody.md", [
@@ -117,149 +164,96 @@ jobs:
             "| --- | --- |",
             `| 💻 Windows（Intel / AMD，x64） | [⬇️ 下载 Windows x64 安装包](${download(windows)}) |`,
             `| 💻 Windows（ARM64） | [⬇️ 下载 Windows ARM64 安装包](${download(windowsArm)}) |`,
-            // `| 🍎 Mac（M 系列芯片） | [⬇️ 下载 M 系列 Mac 安装包](${download(macArm)}) |`,
-            // `| 🍎 Mac（Intel 芯片） | [⬇️ 下载 Intel Mac 安装包](${download(macIntel)}) |`,
-            // `| 🐧 Linux（Intel / AMD，x64） | [⬇️ 下载 Linux x64 DEB](${download(linux)}) |`,
-            // `| 🐧 Linux（ARM64） | [⬇️ 下载 Linux ARM64 DEB](${download(linuxArm)}) |`,
-            // `| 📱 Android（ARM64，Android 8 及以上） | [⬇️ 下载 Android APK](${download(android)}) |`,
+            `| 🍎 Mac（M 系列芯片） | [⬇️ 下载 M 系列 Mac 安装包](${download(macArm)}) |`,
+            `| 🍎 Mac（Intel 芯片） | [⬇️ 下载 Intel Mac 安装包](${download(macIntel)}) |`,
+            `| 🐧 Linux（Intel / AMD，x64） | [⬇️ 下载 Linux x64 DEB](${download(linux)}) |`,
+            `| 🐧 Linux（ARM64） | [⬇️ 下载 Linux ARM64 DEB](${download(linuxArm)}) |`,
+            `| 📱 Android（ARM64，Android 8 及以上） | [⬇️ 下载 Android APK](${download(android)}) |`,
             "",
             "> 💡 手动安装请选择上表中的链接。下方其他文件供软件自动更新使用。",
             "",
             "## 🚀 安装说明",
             "",
             "- 💻 **Windows**：双击下载的安装包，按提示完成安装。",
-            // "- 🍎 **Mac（macOS 14 及以上）**：双击下载的 `.pkg`，按提示继续安装；安装期间会自动下载并准备必要运行时，完成后从“应用程序”打开 Toonflow。",
-            // "- 🐧 **Linux（Ubuntu 24.04 / Debian 13 及以上）**：需要 glibc 2.39 及以上，Ubuntu 22.04、Debian 12 暂不支持。选择对应架构的 DEB，在下载目录执行 `sudo apt install ./toonflow-版本号-linux-架构.deb`。安装后可在「设置 → 关于」更新；使用 2.0.10 的用户需先手动覆盖安装一次。",
-            // "- 📱 **Android**：在手机上打开 APK，按系统提示允许此来源安装应用。后续版本可直接覆盖安装。",
+            "- 🍎 **Mac（macOS 14 及以上）**：双击下载的 `.pkg`，按提示继续安装；安装期间会自动下载并准备必要运行时，完成后从“应用程序”打开 Toonflow。",
+            "- 🐧 **Linux（Ubuntu 24.04 / Debian 13 及以上）**：需要 glibc 2.39 及以上，Ubuntu 22.04、Debian 12 暂不支持。选择对应架构的 DEB，在下载目录执行 `sudo apt install ./toonflow-版本号-linux-架构.deb`。安装后可在「设置 → 关于」更新；使用 2.0.10 的用户需先手动覆盖安装一次。",
+            "- 📱 **Android**：在手机上打开 APK，按系统提示允许此来源安装应用。后续版本可直接覆盖安装。",
             "",
-            // "两种 Mac 应用使用 Developer ID Application 签名，PKG 安装包使用 Developer ID Installer 签名，并完成 Apple 公证。首次打开时，macOS 仍可能提示确认打开从互联网下载的应用。",
-            // "旧版 Intel Mac 客户端首次迁移到统一 SDK 版本时，请下载完整 PKG 覆盖安装；旧版增量更新不能直接迁移。安装前请退出应用并备份原数据目录。",
+            "两种 Mac 应用使用 Developer ID Application 签名，PKG 安装包使用 Developer ID Installer 签名，并完成 Apple 公证。首次打开时，macOS 仍可能提示确认打开从互联网下载的应用。",
+            "旧版 Intel Mac 客户端首次迁移到统一 SDK 版本时，请下载完整 PKG 覆盖安装；旧版增量更新不能直接迁移。安装前请退出应用并备份原数据目录。",
             "",
             "---",
             "",
           ].join("\n"));
           JS
+      - uses: oven-sh/setup-bun@v2
+        if: ${{ !inputs.artifactRunId || inputs.desktopUpdatesOnly }}
+        with:
+          bun-version: 1.4.5
+      - name: 下载在线预览 HTML
+        if: ${{ !inputs.artifactRunId }}
+        uses: actions/download-artifact@v8
+        with:
+          name: toonflow-html-${{ needs.build.outputs.version }}
+          path: preview
+      - name: 上传在线预览 HTML
+        if: ${{ !inputs.artifactRunId }}
+        id: preview
+        env:
+          uploadKey: ${{ secrets.TFROUTER_UPLOAD_KEY }}
+          uploadPutUrl: ${{ secrets.TFROUTER_UPLOAD_PUT_URL }}
+        run: |
+          bun -e '
+          import { appendFileSync } from "node:fs";
+
+          const version = process.env.releaseVersion ?? "";
+          const authorizeCode = process.env.uploadKey ?? "";
+          if (!/^\d+\.\d+\.\d+$/.test(version) || version.length > 128) throw new Error("在线预览版本号无效");
+          if (!authorizeCode.trim()) throw new Error("请配置 TFROUTER_UPLOAD_KEY Secret");
+          const url = URL.parse((process.env.uploadPutUrl ?? "").trim().replace(/\/$/, ""));
+          if (!url || url.protocol !== "https:" || url.username || url.password || url.search || url.hash || !url.pathname.endsWith("/uploadTf/upload")) {
+            throw new Error("TFROUTER_UPLOAD_PUT_URL 必须是以 /uploadTf/upload 结尾的 HTTPS 发布接口地址");
+          }
+
+          // Bun 会给 text/html 追加 charset，使用接口允许的另一种文件类型。
+          const file = Bun.file("preview/index.html", { type: "application/octet-stream" });
+          if (!file.size || file.size > 100 * 1024 * 1024) throw new Error("在线预览 HTML 必须非空且不超过 100 MiB");
+          const form = new FormData();
+          form.set("authorizeCode", authorizeCode);
+          form.set("version", version);
+          form.set("file", file, "index.html");
+          const response = await fetch(new URL("uploadHtml", url), {
+            method: "POST", body: form, redirect: "error", signal: AbortSignal.timeout(600000),
+          }).catch(() => { throw new Error("在线预览 HTML 上传失败或超时"); });
+          if (response.status !== 200) throw new Error(`在线预览 HTML 上传失败（HTTP ${response.status}）`);
+          const result = await response.json().catch(() => { throw new Error("在线预览上传接口未返回有效 JSON"); });
+          if (result?.code !== 200) throw new Error("在线预览 HTML 上传未成功（要求 code=200）");
+          const htmlPath = result.data?.htmlPath;
+          const page = typeof htmlPath === "string" && URL.parse(htmlPath);
+          if (!page || page.protocol !== "https:" || page.username || page.password || htmlPath.length > 1024 || /[\s?#]/.test(htmlPath)) {
+            throw new Error("在线预览上传响应缺少有效的 htmlPath");
+          }
+          appendFileSync(process.env.GITHUB_OUTPUT, `htmlPath=${htmlPath}\n`);
+          '
       - name: 发布安装包及更新文件
+        if: ${{ !inputs.desktopUpdatesOnly }}
         uses: softprops/action-gh-release@v3
         with:
-          tag_name: v${{ needs.build.outputs.version }}
+          tag_name: v${{ env.releaseVersion }}
+          # 补发时标签必须已经存在且指向原构建，避免再次指定旧提交触发 GitHub 权限校验。
           target_commitish: ${{ needs.build.outputs.commit }}
-          name: Toonflow ${{ needs.build.outputs.version }}
+          name: Toonflow ${{ env.releaseVersion }}
           make_latest: true
           body_path: releaseBody.md
           generate_release_notes: true
           fail_on_unmatched_files: true
           files: artifacts/*
-      - name: 上传到阿里云 OSS
-        # ACT: Bucket 由用户配置为整个公共读，对象继承 Bucket ACL；RAM 策略仅需该前缀的 PutObject 与 GetObject。
-        timeout-minutes: 60
-        env:
-          releaseVersion: ${{ needs.build.outputs.version }}
-          ossAccessKeyId: ${{ secrets.OSS_ACCESS_KEY_ID }}
-          ossAccessKeySecret: ${{ secrets.OSS_ACCESS_KEY_SECRET }}
-          ossRegion: ${{ secrets.OSS_REGION }}
-          ossEndpoint: ${{ secrets.OSS_ENDPOINT }}
-          ossBucket: ${{ secrets.OSS_BUCKET }}
-        run: |
-          set -euo pipefail
-
-          missing=()
-          [ -n "$ossAccessKeyId" ] || missing+=(OSS_ACCESS_KEY_ID)
-          [ -n "$ossAccessKeySecret" ] || missing+=(OSS_ACCESS_KEY_SECRET)
-          [ -n "$ossRegion" ] || missing+=(OSS_REGION)
-          [ -n "$ossEndpoint" ] || missing+=(OSS_ENDPOINT)
-          [ -n "$ossBucket" ] || missing+=(OSS_BUCKET)
-          if [ "${#missing[@]}" -gt 0 ]; then
-            echo "::warning::未配置 ${missing[*]} Secret，跳过上传到阿里云 OSS"
-            exit 0
-          fi
-
-          version="$releaseVersion"
-          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::发布版本号必须为 X.Y.Z"; exit 1; }
-          [[ "$ossBucket" =~ ^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$ ]] || { echo "::error::OSS_BUCKET 无效"; exit 1; }
-          [[ "$ossRegion" =~ ^[a-z0-9-]+$ ]] || { echo "::error::OSS_REGION 无效"; exit 1; }
-          [[ "$ossEndpoint" =~ ^[a-zA-Z0-9.-]+$ ]] || { echo "::error::OSS_ENDPOINT 无效"; exit 1; }
-
-          prefix="toonflow/${version}/"
-          target="oss://${ossBucket}/${prefix}"
-          baseUrl="https://${ossBucket}.${ossEndpoint}/${prefix}"
-          toolsDir="$RUNNER_TEMP/toonflowOssUtil"
-
-          curl --fail --silent --show-error --location --proto '=https' --max-time 120 \
-            -o "$toolsDir.zip" \
-            "https://gosspublic.alicdn.com/ossutil/v2/2.4.1/ossutil-2.4.1-linux-amd64.zip"
-          echo "57ee4c56796a40144acd6b0b96b53b4ba75e5cec09c01d8d0313c09a5524022f  $toolsDir.zip" | \
-            sha256sum --check --status || { echo "::error::ossutil 下载校验失败"; exit 1; }
-          unzip -q -o "$toolsDir.zip" -d "$toolsDir"
-          ossutil="$toolsDir/ossutil-2.4.1-linux-amd64/ossutil"
-          chmod +x "$ossutil"
-
-          export OSS_ACCESS_KEY_ID="$ossAccessKeyId"
-          export OSS_ACCESS_KEY_SECRET="$ossAccessKeySecret"
-          export OSS_REGION="$ossRegion"
-          export OSS_ENDPOINT="$ossEndpoint"
-
-          # ACT: 前缀按版本隔离；公共读 Bucket 用匿名 HEAD 探测，已存在即失败，不覆盖、不删除任何线上文件。
-          for file in artifacts/*; do
-            name="${file##*/}"
-            code=$(curl --silent --output /dev/null --write-out '%{http_code}' --head --max-time 30 --proto '=https' "${baseUrl}${name}" || true)
-            if [ "$code" = "200" ]; then
-              echo "::error::OSS 对象 ${prefix}${name} 已存在，拒绝覆盖。请核对后改用新版本号。"
-              exit 1
-            fi
-          done
-
-          "$ossutil" cp -r artifacts/ "$target" --parallel 4
-
-          for file in artifacts/*; do
-            name="${file##*/}"
-            code=$(curl --silent --output /dev/null --write-out '%{http_code}' --head --max-time 30 --proto '=https' "${baseUrl}${name}" || true)
-            if [ "$code" != "200" ]; then
-              echo "::error::OSS 对象 ${name} 上传后不可公共读（HTTP ${code}），请检查 Bucket 公共读配置。"
-              exit 1
-            fi
-          done
-
-          # ACT: latest 是固定入口，仅覆盖同名对象（-f 跳过询问），不删除任何旧对象；更新器只请求扁平文件名，无需预知版本号。
-          latestPrefix="toonflow/latest/"
-          latestTarget="oss://${ossBucket}/${latestPrefix}"
-          latestBaseUrl="https://${ossBucket}.${ossEndpoint}/${latestPrefix}"
-          "$ossutil" cp -r artifacts/ "$latestTarget" --parallel 4 -f
-
-          for file in artifacts/*; do
-            name="${file##*/}"
-            code=$(curl --silent --output /dev/null --write-out '%{http_code}' --head --max-time 30 --proto '=https' "${latestBaseUrl}${name}" || true)
-            if [ "$code" != "200" ]; then
-              echo "::error::OSS latest 对象 ${name} 上传后不可公共读（HTTP ${code}），请检查 Bucket 公共读配置。"
-              exit 1
-            fi
-          done
-
-          # ACT: 当前构建矩阵仅启用 Windows x64/ARM64；固定别名只覆盖这两个最新安装包，不改动版本目录与 latest 下其他对象。
-          aliases=(
-            "toonflow-latest-Setup.exe:toonflow-${version}-Setup.exe"
-            "toonflow-latest-win-arm64-Setup.exe:toonflow-${version}-win-arm64-Setup.exe"
-          )
-          for alias in "${aliases[@]}"; do
-            aliasName="${alias%%:*}"
-            sourceName="${alias#*:}"
-            aliasSource="artifacts/${sourceName}"
-            [ -f "$aliasSource" ] || { echo "::error::缺少安装包 ${sourceName}，无法生成固定入口 ${aliasName}"; exit 1; }
-            "$ossutil" cp "$aliasSource" "oss://${ossBucket}/${latestPrefix}${aliasName}" -f
-            aliasCode=$(curl --silent --output /dev/null --write-out '%{http_code}' --head --max-time 30 --proto '=https' "${latestBaseUrl}${aliasName}" || true)
-            [ "$aliasCode" = "200" ] || { echo "::error::OSS latest 固定安装包 ${aliasName} 上传后不可公共读（HTTP ${aliasCode}）"; exit 1; }
-            echo "OSS latest 固定安装包：${latestBaseUrl}${aliasName}" >> "$GITHUB_STEP_SUMMARY"
-          done
-
-          echo "OSS 镜像已发布：${baseUrl}" >> "$GITHUB_STEP_SUMMARY"
-          echo "OSS latest 入口：${latestBaseUrl}" >> "$GITHUB_STEP_SUMMARY"
-      - uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: 1.4.5
       - name: 上传到更新托管网站
+        if: ${{ !inputs.artifactRunId || inputs.desktopUpdatesOnly }}
         timeout-minutes: 60
         env:
-          releaseVersion: ${{ needs.build.outputs.version }}
+          htmlPath: ${{ steps.preview.outputs.htmlPath }}
+          desktopUpdatesOnly: ${{ inputs.desktopUpdatesOnly }}
           uploadKey: ${{ secrets.TFROUTER_UPLOAD_KEY }}
           uploadPutUrl: ${{ secrets.TFROUTER_UPLOAD_PUT_URL }}
           uploadGetPutUrl: ${{ secrets.TFROUTER_UPLOAD_GET_PUT_URL }}
@@ -269,15 +263,14 @@ jobs:
           import { extname, join } from "node:path";
 
           const version = process.env.releaseVersion ?? "";
+          const desktopUpdatesOnly = process.env.desktopUpdatesOnly === "true";
+          const htmlPath = process.env.htmlPath;
+          if (!desktopUpdatesOnly && !htmlPath) throw new Error("缺少在线预览地址，停止发布");
           const authorizeCode = process.env.uploadKey ?? "";
           const uploadPutUrl = process.env.uploadPutUrl ?? "";
           const uploadGetPutUrl = process.env.uploadGetPutUrl ?? "";
-          const missingSecrets = Object.entries({ TFROUTER_UPLOAD_KEY: authorizeCode, TFROUTER_UPLOAD_PUT_URL: uploadPutUrl, TFROUTER_UPLOAD_GET_PUT_URL: uploadGetPutUrl })
-            .filter(([, value]) => !value.trim())
-            .map(([name]) => name);
-          if (missingSecrets.length) {
-            console.log(`::warning::未配置 ${missingSecrets.join("、")} Secret，跳过上传到更新托管网站`);
-            process.exit(0);
+          for (const [name, value] of Object.entries({ TFROUTER_UPLOAD_KEY: authorizeCode, TFROUTER_UPLOAD_PUT_URL: uploadPutUrl, TFROUTER_UPLOAD_GET_PUT_URL: uploadGetPutUrl })) {
+            if (!value.trim()) throw new Error(`请配置 ${name} Secret`);
           }
           if (!/^\d+\.\d+\.\d+$/.test(version)) throw new Error("发布版本号必须为 X.Y.Z");
 
@@ -293,10 +286,10 @@ jobs:
           const targets = [
             { platform: "win", arch: "x64" },
             { platform: "win", arch: "arm64" },
-            // { platform: "macos", arch: "arm64" },
-            // { platform: "macos", arch: "x64" },
-            // { platform: "linux", arch: "x64" },
-            // { platform: "linux", arch: "arm64" },
+            { platform: "macos", arch: "arm64" },
+            { platform: "macos", arch: "x64" },
+            { platform: "linux", arch: "x64" },
+            { platform: "linux", arch: "arm64" },
           ];
           // ACT: Android 和独立站点仅在 GitHub Release 发布，更新托管接口只登记桌面版本。
           const githubOnly = new Set([`toonflow-${version}-android-arm64.apk`]);
@@ -421,6 +414,6 @@ jobs:
             throw error;
           });
           // ACT: 所有文件上传成功后一次性登记；登记请求不自动重试，避免重复发布。
-          await postJson(uploadPutUrl, { platforms }, "登记更新版本");
+          await postJson(uploadPutUrl, desktopUpdatesOnly ? { platforms } : { platforms, htmlPath }, "登记更新版本");
           console.log(`更新托管网站已发布 ${version}，共 ${platforms.length} 个平台版本`);
           '
